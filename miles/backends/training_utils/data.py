@@ -53,6 +53,18 @@ def get_rollout_data(
     rollout_data["loss_masks"] = [
         torch.tensor(t, dtype=torch.int, device=torch.cuda.current_device()) for t in rollout_data["loss_masks"]
     ]
+    # Client-supplied per-token RL tensors (tinker seam) arrive on CPU; the
+    # native path computes these on-actor. Loss math assumes one device.
+    for _key in ("log_probs", "ref_log_probs", "advantages", "values", "returns", "loss_weights"):
+        if rollout_data.get(_key):
+            rollout_data[_key] = [
+                (
+                    t.to(device=torch.cuda.current_device())
+                    if torch.is_tensor(t)
+                    else torch.tensor(t, dtype=torch.float32, device=torch.cuda.current_device())
+                )
+                for t in rollout_data[_key]
+            ]
     if args.enable_witness:
         seq_witness_ids = rollout_data.pop("seq_witness_ids")
         rollout_data["witness_ids"] = [
@@ -157,6 +169,12 @@ def get_batch(
 
     if "dynamic_global_batch_size" in data_iterator.rollout_data:
         batch["dynamic_global_batch_size"] = data_iterator.rollout_data["dynamic_global_batch_size"]
+
+    # Tinker seam: forward per-request scalar metadata to the loss layer
+    # (same pattern as dynamic_global_batch_size above).
+    for tinker_key in ("_loss_type_override", "_loss_norm_total"):
+        if tinker_key in data_iterator.rollout_data:
+            batch[tinker_key] = data_iterator.rollout_data[tinker_key]
 
     # No-op safety net if batches reach get_batch without rollout-level preprocessing.
     expand_multimodal_rollout_data_in_place(batch, qkv_format=qkv_format)

@@ -55,7 +55,15 @@ from .ft.in_memory_checkpoint import InMemoryCheckpointManager
 from .ft.indep_dp import reconfigure_indep_dp_group
 from .initialize import init, is_first_replica_megatron_main_rank
 from .lora_utils import is_lora_enabled
-from .model import TrainStepOutcome, forward_only, initialize_model_and_optimizer, save, train
+from .model import (
+    TrainStepOutcome,
+    forward_backward_pass,
+    forward_only,
+    initialize_model_and_optimizer,
+    optimizer_step,
+    save,
+    train,
+)
 from .parallel import verify_megatron_parallel_state
 from .replay_utils import register_replay_list_moe
 from .update_weight.common import named_params_and_buffers
@@ -765,6 +773,127 @@ class MegatronTrainRayActor(TrainRayActor):
 
         self.weights_backuper.backup(model_tag)
         self._active_model_tag = model_tag
+
+    # --- Tinker seam -------------------------------------------------------
+    # Decoupled train-step primitives for the Tinker API:
+    # N x forward_backward_only accumulate gradients, one
+    # apply_optimizer_step applies them with a per-call LR.
+
+    @with_logs
+    def forward_backward_only(self, rollout_id: int, rollout_data_ref: Box) -> dict:
+        """Forward + backward WITHOUT the optimizer step; grads accumulate.
+
+        Also returns per-sample response log-probs (Tinker's fb contract).
+        Computed via a forward-only pass on the same (pre-step) weights; can
+        later be extracted from the loss pass itself to save a forward.
+        """
+        self._heartbeat.bump()
+        if self.args.offload_train:
+            self.wake_up()
+
+        with timer("data_preprocess"):
+            rollout_data, store_get_result = get_rollout_data(self.args, rollout_data_ref, witness_info=None)
+
+        with store_get_result:
+            data_iterator, num_microbatches = get_data_iterator(self.args, self.model, rollout_data)
+
+            log_probs_result = self.compute_log_prob(data_iterator, num_microbatches, rollout_id=rollout_id)
+            log_probs = log_probs_result.get("log_probs") or []
+
+            for iterator in data_iterator:
+                iterator.reset()
+
+            with timer("forward_backward_only"):
+                loss_dict = forward_backward_pass(
+                    rollout_id, data_iterator, self.model, self.optimizer, num_microbatches
+                )
+
+            return {
+                "log_probs": [t.cpu() for t in log_probs],
+                "loss": loss_dict,
+                "partition_indices": rollout_data.get("_partition_indices", []),
+            }
+
+    @with_logs
+    def apply_optimizer_step(
+        self,
+        learning_rate: float | None = None,
+        adapter_slot: int | None = None,
+        adapter_name: str | None = None,
+    ) -> dict:
+        """Apply the optimizer over accumulated grads; optional per-call LR.
+
+        With ``adapter_slot`` (multi-LoRA pool), steps exactly that slot and
+        marks its adapter stale for the next weight push (all ranks agree:
+        the fanout drives every actor with the same arguments)."""
+        with timer("apply_optimizer_step"):
+            if adapter_slot is not None:
+                from .model import optimizer_step_adapter
+
+                result = optimizer_step_adapter(
+                    self.model, self.optimizer, adapter_slot, learning_rate=learning_rate
+                )
+                if result["success"] and adapter_name is not None:
+                    self._multi_lora_pending_push.add(adapter_name)
+            else:
+                result = optimizer_step(
+                    self.model, self.optimizer, self.opt_param_scheduler, learning_rate=learning_rate
+                )
+
+        if result["success"] and self._enable_weight_backup:
+            self.weights_backuper.backup("actor")
+        self._heartbeat.bump()
+        return result
+
+    @with_logs
+    def forward_logprobs(self, rollout_id: int, rollout_data_ref: Box) -> dict:
+        """Forward-only per-sample log-probs (no grad); client order restored
+        via partition_indices by the fanout layer."""
+        self._heartbeat.bump()
+        if self.args.offload_train:
+            self.wake_up()
+
+        with timer("data_preprocess"):
+            rollout_data, store_get_result = get_rollout_data(self.args, rollout_data_ref, witness_info=None)
+
+        with store_get_result:
+            data_iterator, num_microbatches = get_data_iterator(self.args, self.model, rollout_data)
+            result = self.compute_log_prob(data_iterator, num_microbatches, rollout_id=rollout_id)
+
+            log_probs = result.get("log_probs") or []
+            return {
+                "log_probs": [t.cpu() for t in log_probs],
+                "partition_indices": rollout_data.get("_partition_indices", []),
+            }
+
+    @with_logs
+    def load_checkpoint(self, checkpoint_path: str, load_optimizer: bool = True) -> dict:
+        """Load checkpoint_path into this actor.
+
+        load_optimizer=True is the full resume (model + optimizer + scheduler +
+        RNG, iteration restored). load_optimizer=False loads the model weights
+        only: Megatron's --no-load-optim / --no-load-rng / --finetune, so the
+        optimizer keeps its current state and the iteration count resets.
+        """
+        old_args = self.args.load, self.args.no_load_optim, self.args.no_load_rng, self.args.finetune
+        self.args.load = checkpoint_path
+        self.args.no_load_optim = not load_optimizer
+        self.args.no_load_rng = not load_optimizer
+        self.args.finetune = not load_optimizer
+        try:
+            iteration, _ = load_checkpoint(
+                self.model,
+                self.optimizer if load_optimizer else None,
+                self.opt_param_scheduler if load_optimizer else None,
+                checkpointing_context={},
+                skip_load_to_model_and_opt=False,
+            )
+        finally:
+            self.args.load, self.args.no_load_optim, self.args.no_load_rng, self.args.finetune = old_args
+
+        if self._enable_weight_backup:
+            self.weights_backuper.backup("actor")
+        return {"success": True, "iteration": iteration}
 
     @with_logs
     def connect_actor_critic(
