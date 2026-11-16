@@ -16,7 +16,12 @@ FROM lmsysorg/sglang:${SGLANG_IMAGE_TAG} AS sglang
 # ======================================== Arguments =============================================
 
 ARG SGLANG_BRANCH=sglang-miles
-ARG SGLANG_COMMIT=""
+# Pinned by SHA, not branch tip: sglang-miles moves, and FETCH_HEAD builds are
+# unreproducible. This SHA is the branch tip carrying the multi-LoRA fixes
+# (sgl-project/sglang#32376 one-sided expert-target warning, #32421
+# load_lora_adapter_from_distributed under dp attention). Empty string restores
+# the branch-tip behavior.
+ARG SGLANG_COMMIT=3003d70f680d41c59d1b7acbf65cb47795dfd19e
 
 ARG MEGATRON_REPO=radixark/Megatron-LM
 ARG MEGATRON_BRANCH=miles-main
@@ -161,10 +166,12 @@ RUN pip install "git+https://github.com/NVIDIA-NeMo/Emerging-Optimizers.git@v0.1
 RUN TMS_CUDA_MAJOR=$(python3 -c "import torch; print(torch.version.cuda.split('.')[0])") \
     pip install git+https://github.com/fzyzcjy/torch_memory_saver.git@74d68c5e4bedf2b6774f2c92ed0f81b7c8d91ed0 --no-cache-dir --force-reinstall
 RUN pip install "nvidia-modelopt[torch]>=0.37.0" --no-build-isolation
-# radixark/Megatron-Bridge#24 (TE 2.17 grouped-linear contract), merged to @bridge.
+# GavinZhu-GMI fork = radixark @bridge tip 7f0fb345 (incl. #24 TE 2.17 grouped-linear
+# contract) + fork #1: getattr guards in MultiLoRALinear.{state_dict,sharded_state_dict}
+# so hide_adapters() survives torch_dist/megatron-path base loads.
 # Pinned by SHA, not branch: buildkit caches this layer on the instruction text, so a
 # branch that moves leaves the old revision baked into the image with nothing to show it.
-RUN pip install git+https://github.com/radixark/Megatron-Bridge.git@7f0fb3456f8ffe47599b5fd167b454605d85f932 --no-deps --no-build-isolation
+RUN pip install git+https://github.com/GavinZhu-GMI/Megatron-Bridge.git@abeec217557b1d579258db5b2e49010a1205f4cb --no-deps --no-build-isolation
 RUN pip install megatron-energon --no-deps
 RUN pip install multi-storage-client --no-deps
 
@@ -227,8 +234,9 @@ RUN if [ "${ENABLE_CUDA_13}" = "1" ]; then \
 
 # ====================================== Install main package ============================================
 
+ARG MILES_REPO=https://github.com/radixark/miles.git
 ARG MILES_COMMIT=main
-RUN git clone https://github.com/radixark/miles.git /root/miles && \
+RUN git clone ${MILES_REPO} /root/miles && \
     cd /root/miles && \
     git checkout ${MILES_COMMIT} && \
     pip install -e . --no-deps
