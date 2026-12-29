@@ -12,7 +12,7 @@ from megatron.training.global_vars import get_args
 
 from miles.utils import megatron_bridge_utils
 
-from .lora_utils import is_lora_enabled, is_lora_model, load_lora_adapter, save_lora_checkpoint
+from .lora_utils import is_lora_model, load_lora_adapter, save_lora_checkpoint
 
 try:
     # Here we patch out the `validate_non_overlapping_shards_metadata` in both functions
@@ -127,26 +127,18 @@ def load_checkpoint(ddp_model, optimizer, opt_param_scheduler, checkpointing_con
             load_path=load_path,
         )
 
-    # Load LoRA adapter weights if available
-    if is_lora_enabled(args):
-        adapter_path = getattr(args, "lora_adapter_path", None)
-        if adapter_path is not None:
-            loaded, iteration = load_lora_adapter(
-                ddp_model,
-                adapter_path,
-                optimizer=optimizer,
-                opt_param_scheduler=opt_param_scheduler,
-            )
-            if loaded:
-                logger.info(f"Successfully loaded LoRA adapter from {adapter_path}")
-                if iteration is not None:
-                    result = (iteration, result[1])
-            else:
-                logger.warning(
-                    f"LoRA is enabled and --lora-adapter-path={adapter_path} was specified, "
-                    f"but adapter weights could not be loaded. "
-                    f"Training will start with freshly initialized adapter weights."
-                )
+    # a critic has no adapter to load, also when LoRA is enabled
+    adapter_path = getattr(args, "lora_adapter_path", None)
+    if adapter_path is not None and is_lora_model(ddp_model):
+        iteration = load_lora_adapter(
+            ddp_model,
+            adapter_path,
+            optimizer=optimizer,
+            opt_param_scheduler=opt_param_scheduler,
+            load_optimizer=not args.no_load_optim,
+        )
+        if iteration is not None:
+            result = (iteration, result[1])
 
     return result
 

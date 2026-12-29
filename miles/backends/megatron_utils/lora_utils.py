@@ -370,8 +370,9 @@ def save_lora_checkpoint(
        own shard with original parameter names.
 
     When ``optimizer`` is provided, training state (optimizer + LR scheduler) is
-    also saved per-rank for checkpoint resume. Base model weights are frozen and
-    never change, so they are not saved.
+    also saved per-rank for checkpoint resume, including the fp32 weights and Adam
+    moments that a DistributedOptimizer leaves out of its ``state_dict()``. Base
+    model weights are frozen and never change, so they are not saved.
 
     This function is collective: **all ranks must call it** because the bridge
     export performs TP all-gather internally. Only ``dp_rank == 0`` writes files.
@@ -447,10 +448,18 @@ def save_lora_checkpoint(
     # ---- Training state (optimizer + scheduler) for resume ----
     if optimizer is not None:
         rank = dist.get_rank() if dist.is_initialized() else 0
+        distributed_optimizers = _distributed_optimizers(optimizer)
+        # before the first step() there are no moments to save; these fill only empty states, with zeros
+        _zero_init_empty_hdo_states(distributed_optimizers)
+        optimizer_state = optimizer.state_dict()  # after the line above, so that it holds step 0
+        for sub in distributed_optimizers:
+            if sub.init_state_fn is not None:
+                sub.init_state_fn(sub.optimizer, sub.config)
         torch.save(
             {
                 "iteration": iteration,
-                "optimizer": optimizer.state_dict(),
+                "optimizer": optimizer_state,
+                "parameter_state": [sub.get_parameter_state_dp_reshardable() for sub in distributed_optimizers],
                 "opt_param_scheduler": opt_param_scheduler.state_dict() if opt_param_scheduler else None,
             },
             save_path / f"training_state_rank{rank}.pt",
@@ -465,98 +474,137 @@ def save_lora_checkpoint(
 
 def load_lora_adapter(
     model: Sequence[torch.nn.Module],
-    adapter_path: str,
+    adapter_path: str | Path,
     *,
-    optimizer: Any | None = None,
-    opt_param_scheduler: Any | None = None,
-) -> tuple[bool, int | None]:
-    """Load LoRA adapter weights from a saved checkpoint into the model.
+    optimizer: Any | None,
+    opt_param_scheduler: Any | None,
+    load_optimizer: bool,
+) -> int | None:
+    """Load an adapter written by ``save_lora_checkpoint`` into the model.
 
-    Attempts to load from Megatron-native format first (per-rank ``.pt`` files),
-    which preserves the exact TP/PP sharding and requires no name conversion.
-    Falls back to HF PEFT ``adapter_model.bin`` if native files are not found
-    (not yet implemented for HF PEFT format).
+    Reads the Megatron-native format (per-rank ``.pt`` files), which preserves the
+    exact TP/PP sharding and requires no name conversion. Loading the HF PEFT
+    format is not yet implemented.
 
-    When ``optimizer`` is provided, also restores training state (optimizer +
-    LR scheduler) from a co-located ``training_state_rank*.pt`` file.
+    With ``load_optimizer`` this is a full resume: the optimizer and LR scheduler
+    state are restored too. Without it only the weights are loaded, and the
+    optimizer keeps its state. An adapter that does not match the model's, or a full
+    resume without the optimizer state, raises before anything has changed.
 
     Args:
         model: List of DDP-wrapped model chunks with LoRA layers already applied.
         adapter_path: Path to the adapter checkpoint directory.
-        optimizer: If provided, restore optimizer state for training resume.
+        optimizer: The model's optimizer, or None if there is none to keep in step.
         opt_param_scheduler: If provided, restore LR scheduler state.
+        load_optimizer: Restore the training state along with the weights.
 
     Returns:
-        ``(loaded, iteration)`` — *loaded* is True if adapter weights were
-        successfully loaded; *iteration* is the saved iteration number (or None
-        if no training state was found).
+        The saved iteration after a full resume, otherwise None.
     """
+    from megatron.core.optimizer.cpu_offloading.hybrid_optimizer import HybridDeviceOptimizer
+
     adapter_dir = Path(adapter_path)
-    if not adapter_dir.exists():
-        logger.warning(f"LoRA adapter path does not exist: {adapter_dir}")
-        return False, None
+    adapter_state = _read_native_adapter(model, adapter_dir)
+    training_state = _read_training_state(adapter_dir) if load_optimizer and optimizer is not None else None
 
-    tp_rank = get_parallel_state().tp.rank
-    pp_rank = get_parallel_state().pp.rank
+    for param, saved in adapter_state:
+        param.data.copy_(saved.to(device=param.device))
+    logger.info(f"Loaded {len(adapter_state)} adapter tensors from {adapter_dir}")
 
-    # ---- Try Megatron-native format first (fast, no conversion needed) ----
-    native_path = adapter_dir / f"adapter_megatron_tp{tp_rank}_pp{pp_rank}.pt"
-    if native_path.exists():
-        state_dict = torch.load(native_path, map_location="cpu", weights_only=True)
-        loaded = 0
-        for model_chunk in model:
-            for name, param in model_chunk.named_parameters():
-                if name in state_dict:
-                    param.data.copy_(state_dict[name].to(device=param.device))
-                    loaded += 1
-        logger.info(f"Loaded {loaded} adapter tensors from Megatron-native checkpoint: {native_path}")
-
-        iteration = _load_training_state(adapter_dir, optimizer, opt_param_scheduler)
-        return True, iteration
-
-    # ---- HF PEFT format (future work) ----
-    hf_path = adapter_dir / "adapter_model.bin"
-    if hf_path.exists():
-        logger.warning(
-            f"Found HF PEFT adapter at {hf_path} but direct HF PEFT loading into "
-            f"Megatron is not yet supported. Please save using Megatron-native format "
-            f"(adapter_megatron_tp*_pp*.pt files) for checkpoint resume."
-        )
-        return False, None
-
-    logger.warning(f"No adapter checkpoint found at {adapter_dir}")
-    return False, None
-
-
-def _load_training_state(
-    adapter_dir: Path,
-    optimizer: Any | None,
-    opt_param_scheduler: Any | None,
-) -> int | None:
-    """Restore optimizer/scheduler state saved alongside a LoRA adapter checkpoint."""
     if optimizer is None:
         return None
-
-    rank = dist.get_rank() if dist.is_initialized() else 0
-    state_path = adapter_dir / f"training_state_rank{rank}.pt"
-    if not state_path.exists():
+    if training_state is None:
+        # its fp32 weights are older than the adapter; without this the next step() writes them back over it
+        optimizer.reload_model_params()
         return None
 
-    # Optimizer state dicts may contain non-tensor objects (e.g. step counts,
-    # param group metadata), so full unpickling is required here.
-    training_state = torch.load(state_path, map_location="cpu", weights_only=False)
-
+    distributed_optimizers = _distributed_optimizers(optimizer)
+    _zero_init_empty_hdo_states(distributed_optimizers)
     optimizer.load_state_dict(training_state["optimizer"])
-    logger.info("Restored optimizer state from LoRA checkpoint")
-
+    for sub, parameter_state in zip(distributed_optimizers, training_state["parameter_state"], strict=True):
+        sub.load_parameter_state_from_dp_reshardable(parameter_state)
+        if isinstance(sub.optimizer, HybridDeviceOptimizer):
+            # Megatron's other two loaders do this themselves; without it the next step() uses the old host copies
+            sub.optimizer._sync_hdo_state_to_sub_optimizers()
     if opt_param_scheduler is not None and training_state.get("opt_param_scheduler") is not None:
         opt_param_scheduler.load_state_dict(training_state["opt_param_scheduler"])
-        logger.info("Restored LR scheduler state from LoRA checkpoint")
+    logger.info(f"Resuming LoRA training from iteration {training_state['iteration']}")
+    return training_state["iteration"]
 
-    iteration = training_state.get("iteration")
-    if iteration is not None:
-        logger.info(f"Resuming LoRA training from iteration {iteration}")
-    return iteration
+
+def _read_native_adapter(
+    model: Sequence[torch.nn.Module], adapter_dir: Path
+) -> list[tuple[torch.nn.Parameter, torch.Tensor]]:
+    """This rank's adapter parameters, each with its saved tensor."""
+    parallel_state = get_parallel_state()
+    path = adapter_dir / f"adapter_megatron_tp{parallel_state.tp.rank}_pp{parallel_state.pp.rank}.pt"
+    if not path.exists():
+        raise FileNotFoundError(
+            f"No Megatron-native adapter at {path}. Loading an HF PEFT adapter (adapter_model.bin) is not yet supported."
+        )
+
+    state_dict = torch.load(path, map_location="cpu", weights_only=True)
+    params = [
+        (name, param)
+        for model_chunk in model
+        for name, param in model_chunk.named_parameters()
+        if _is_adapter_param_name(name)
+    ]
+    names = {name for name, _ in params}
+    missing = sorted(names - state_dict.keys())
+    unexpected = sorted(state_dict.keys() - names)
+    # copy_ would broadcast a tensor of another shape
+    reshaped = sorted(name for name, param in params if name in state_dict and state_dict[name].shape != param.shape)
+    if missing or unexpected or reshaped:
+        raise RuntimeError(
+            f"Adapter checkpoint {path} does not match the model's adapter: "
+            f"missing={missing}, unexpected={unexpected}, of another shape={reshaped}"
+        )
+    return [(param, state_dict[name]) for name, param in params]
+
+
+def _read_training_state(adapter_dir: Path) -> dict[str, Any]:
+    """This rank's optimizer/scheduler state, saved alongside the adapter."""
+    rank = dist.get_rank() if dist.is_initialized() else 0
+    path = adapter_dir / f"training_state_rank{rank}.pt"
+    # Optimizer state dicts may contain non-tensor objects (e.g. step counts,
+    # param group metadata), so full unpickling is required here.
+    state = torch.load(path, map_location="cpu", weights_only=False) if path.exists() else {}
+    if state.get("optimizer") is None or state.get("parameter_state") is None:
+        raise RuntimeError(
+            f"{path} does not hold the full optimizer state: it was saved without it, on fewer ranks, or before the "
+            "fp32 weights and Adam moments were part of it. Load the weights only (--no-load-optim) to train on with a fresh optimizer."
+        )
+    return state
+
+
+def _distributed_optimizers(optimizer: Any) -> list[Any]:
+    """The DistributedOptimizers under ``optimizer``, whose ``state_dict()`` leaves out the per-parameter state."""
+    from megatron.core.optimizer import ChainedOptimizer, DistributedOptimizer
+
+    subs = optimizer.chained_optimizers if isinstance(optimizer, ChainedOptimizer) else [optimizer]
+    return [sub for sub in subs if isinstance(sub, DistributedOptimizer)]
+
+
+def _zero_init_empty_hdo_states(subs: list[Any]) -> None:
+    """Give each ``--optimizer-cpu-offload`` optimizer that has not stepped yet its state: zero moments, at step 0.
+
+    Megatron has no ``init_state_fn`` for these. Its ``load_state_dict()`` fills an empty state with a real step on
+    random gradients, which also writes the optimizer's old weights over the model's.
+    """
+    from megatron.core.optimizer.cpu_offloading.hybrid_optimizer import HybridDeviceOptimizer
+
+    for sub in subs:
+        if not isinstance(sub.optimizer, HybridDeviceOptimizer) or sub.optimizer.state:
+            continue
+        for optimizer in sub.optimizer.sub_optimizers:
+            for master in (master for group in optimizer.param_groups for master in group["params"]):
+                state = {"exp_avg": torch.zeros_like(master), "exp_avg_sq": torch.zeros_like(master)}
+                if isinstance(optimizer, torch.optim.Adam | torch.optim.AdamW):
+                    # torch counts the step per parameter, TransformerEngine per param group
+                    state["step"] = torch.zeros((), device=master.device)
+                optimizer.state[master] = state
+        sub.optimizer._sync_sub_optimizers_state_to_hdo()
 
 
 # ---------------------------------------------------------------------------
