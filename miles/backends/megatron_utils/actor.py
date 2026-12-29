@@ -871,9 +871,11 @@ class MegatronTrainRayActor(TrainRayActor):
         """Load checkpoint_path into this actor.
 
         load_optimizer=True is the full resume (model + optimizer + scheduler +
-        RNG, iteration restored). load_optimizer=False loads the model weights
+        RNG, iteration restored; a LoRA checkpoint holds no RNG state, so there it
+        keeps running). load_optimizer=False loads the model weights
         only: Megatron's --no-load-optim / --no-load-rng / --finetune, so the
-        optimizer keeps its current state and the iteration count resets.
+        optimizer keeps its current state and the iteration count resets. It is
+        passed along either way: its fp32 copy of the weights has to follow.
         """
         old_args = self.args.load, self.args.no_load_optim, self.args.no_load_rng, self.args.finetune
         self.args.load = checkpoint_path
@@ -883,7 +885,7 @@ class MegatronTrainRayActor(TrainRayActor):
         try:
             iteration, _ = load_checkpoint(
                 self.model,
-                self.optimizer if load_optimizer else None,
+                self.optimizer,
                 self.opt_param_scheduler if load_optimizer else None,
                 checkpointing_context={},
                 skip_load_to_model_and_opt=False,

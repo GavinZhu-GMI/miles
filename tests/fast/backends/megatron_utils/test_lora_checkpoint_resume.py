@@ -170,16 +170,35 @@ class _Run:
         checkpoint.save_checkpoint_with_lora(iteration, [self.chunk], self.optimizer, self.scheduler)
         return Path(self.args.save) / f"iter_{iteration:07d}"
 
-    def start(self) -> int:
+    def load(self, path: Path, *, load_optimizer: bool) -> dict:
+        """The actor's own method: a load into a live model."""
+        from miles.backends.megatron_utils.actor import MegatronTrainRayActor
+
+        actor = SimpleNamespace(
+            args=self.args,
+            model=[self.chunk],
+            optimizer=self.optimizer,
+            opt_param_scheduler=self.scheduler,
+            _enable_weight_backup=False,
+        )
+        return MegatronTrainRayActor.load_checkpoint(actor, str(path), load_optimizer=load_optimizer)
+
+    def start(self, checkpointing_context: dict | None = None) -> int:
         """What initialize_model_and_optimizer does with ``--load`` and ``--lora-adapter-path``."""
         iteration, _ = checkpoint.load_checkpoint(
-            [self.chunk], self.optimizer, self.scheduler, checkpointing_context=None, skip_load_to_model_and_opt=False
+            [self.chunk], self.optimizer, self.scheduler, checkpointing_context, skip_load_to_model_and_opt=False
         )
         return iteration
 
 
 @pytest.fixture
-def args(tmp_path, monkeypatch) -> Namespace:
+def megatron_loads() -> list[tuple[str, bool]]:
+    """Each load by Megatron: from where, and whether as the weights of a base model only."""
+    return []
+
+
+@pytest.fixture
+def args(tmp_path, monkeypatch, megatron_loads) -> Namespace:
     base = tmp_path / "base_torch_dist"
     base.mkdir()
     (base / "latest_checkpointed_iteration.txt").write_text("release")
@@ -203,6 +222,7 @@ def args(tmp_path, monkeypatch) -> Namespace:
     )
 
     def megatron_load(ddp_model, optimizer, opt_param_scheduler, checkpointing_context, skip_load_to_model_and_opt):
+        megatron_loads.append((args.load, args.finetune and args.no_load_optim and args.no_load_rng))
         if not (Path(args.load) / "latest_checkpointed_iteration.txt").is_file():
             args.finetune = True  # "attempting to finetune with checkpoint in" args.pretrained_checkpoint
         for chunk in ddp_model:
@@ -217,6 +237,11 @@ def args(tmp_path, monkeypatch) -> Namespace:
     hf_export = SimpleNamespace(export_adapter_weights=lambda *_, **__: iter(()))
     bridge.AutoBridge = SimpleNamespace(from_hf_pretrained=lambda *_, **__: hf_export)
     monkeypatch.setitem(sys.modules, "megatron.bridge", bridge)
+    # the actor's module imports these two, and the CPU CI has neither
+    for package, name in (("torch_memory_saver", "torch_memory_saver"), ("mooncake.engine", "TransferEngine")):
+        stub = ModuleType(package)
+        setattr(stub, name, None)
+        monkeypatch.setitem(sys.modules, package, stub)
     monkeypatch.setattr(megatron_bridge_utils, "patch_megatron_model", nullcontext)
     monkeypatch.setattr(lora_utils, "get_parallel_state", lambda: parallel_state)
     monkeypatch.setattr(checkpoint, "get_args", lambda: args)
@@ -233,6 +258,13 @@ def trained(args) -> _Run:
 
 def _assert_same(actual, expected):
     torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+
+def _fresh_optimizer_on(chunk: _Chunk, args: Namespace) -> _Run:
+    run = _Run(args, adapter=0.0)
+    run.chunk.load_state_dict(chunk.state_dict())
+    run.optimizer.reload_model_params()
+    return run
 
 
 def _edit(path: Path, change) -> None:
@@ -377,3 +409,99 @@ class TestACheckpointThatCannotBeRestored:
             run.start()
 
         _assert_same(run.chunk.adapter(), before)
+
+
+class TestLoadIntoALiveModel:
+    """The actor's load_checkpoint on an ``iter_N`` directory, which holds the adapter and no base model."""
+
+    def test_a_full_load_trains_on_as_if_never_interrupted(self, args, trained, megatron_loads):
+        """Megatron falls back to the base model for such a directory: the load reported success with the old adapter."""
+        saved, path = trained.chunk.adapter(), trained.save(3)
+        run = _Run(args, adapter=20.0)
+
+        assert run.load(path, load_optimizer=True) == {"success": True, "iteration": 3}
+
+        assert megatron_loads == [(args.ref_load, True)]
+        assert run.chunk.module.linear_qkv.weight.unique().tolist() == [BASE_IN_CHECKPOINT]
+        _assert_same(run.chunk.adapter(), saved)
+        assert run.scheduler.num_steps == 3
+        _assert_same(run.train(-0.2), trained.train(-0.2))
+
+    def test_a_weights_only_load_trains_on_from_the_loaded_weights(self, args, trained):
+        """An optimizer that keeps its old fp32 copy writes the old adapter back at the next step."""
+        saved, path = trained.chunk.adapter(), trained.save(3)
+        run = _Run(args, adapter=20.0)
+
+        assert run.load(path, load_optimizer=False) == {"success": True, "iteration": 0}
+
+        _assert_same(run.chunk.adapter(), saved)
+        _assert_same(run.train(-0.2), _fresh_optimizer_on(trained.chunk, args).train(-0.2))
+
+    def test_a_weights_only_load_leaves_the_optimizer_state_alone(self, args, trained):
+        """Weights only is not a reset: the run keeps its own moments, step count and schedule."""
+        path = trained.save(3)
+        run = _Run(args, adapter=20.0)
+        run.train(5.0)
+        moments = run.moments()
+
+        run.load(path, load_optimizer=False)
+
+        _assert_same(run.moments(), moments)
+        assert [part.optimizer.param_groups[0]["step"] for part in run.parts] == [1, 1]
+        assert run.scheduler.num_steps == 1
+
+    def test_an_iteration_without_an_adapter_fails(self, args, tmp_path):
+        """With neither a tracker file nor an adapter, Megatron's fallback reported success with the base model."""
+        path = tmp_path / "save" / "iter_0000003"
+        path.mkdir(parents=True)
+        (path / "common.pt").write_text("")
+
+        with pytest.raises(FileNotFoundError, match="iter_0000003/adapter"):
+            _Run(args, adapter=2.0).load(path, load_optimizer=False)
+
+    @pytest.mark.parametrize("adapter, tracker", [(None, False), (2.0, True)], ids=["without_lora", "a_base_model"])
+    def test_other_checkpoints_still_load_through_megatron(self, args, tmp_path, megatron_loads, adapter, tracker):
+        """Only a LoRA save takes the new path: not a model without LoRA, nor a base model saved as an ``iter_N``."""
+        path = tmp_path / "save" / "iter_0000003"
+        path.mkdir(parents=True)
+        (path / ("latest_checkpointed_iteration.txt" if tracker else "common.pt")).write_text("3")
+
+        _Run(args, adapter=adapter).load(path, load_optimizer=True)
+
+        assert megatron_loads == [(str(path), False)]
+
+
+def test_recovery_from_memory_does_not_read_the_disk(args, trained, megatron_loads):
+    """A recovery takes its state from its peers, whatever ``--load`` names."""
+    args.load = str(trained.save(3))
+    run = _Run(args, adapter=20.0)
+    before = run.chunk.adapter()
+
+    run.start({"local_checkpoint_manager": object()})
+
+    assert megatron_loads == [(args.load, False)]
+    _assert_same(run.chunk.adapter(), before)
+
+
+def test_a_new_model_with_its_base_in_hf_format(args, trained, monkeypatch):
+    """Without ``--ref-load`` there is no converted base model: it comes from ``--hf-checkpoint``, through the bridge."""
+    base = Path(args.save).parent / "hf_base"
+    base.mkdir()
+    (base / "config.json").write_text("{}")
+    args.ref_load, args.hf_checkpoint = None, str(base)
+    args.fp16, args.bf16, args.load_main_params_from_ckpt = False, True, False
+    loaded_from = []
+    bridge = SimpleNamespace(load_hf_weights=lambda _: None)
+    args.load = str(trained.save(3))
+    args.no_load_optim = args.no_load_rng = args.finetune = True
+    monkeypatch.setattr(
+        sys.modules["megatron.bridge"].AutoBridge,
+        "from_hf_pretrained",
+        lambda source, **_: loaded_from.append(source) or bridge,
+    )
+    run = _Run(args, adapter=0.0)
+
+    assert run.start() == 0
+
+    assert loaded_from == [str(base)]
+    _assert_same(run.chunk.adapter(), trained.chunk.adapter())
