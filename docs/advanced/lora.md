@@ -26,7 +26,7 @@ the miles repo:
 | `--lora-type` | LoRA variant: `lora` (merged QKV / gated-MLP) or `canonical_lora` (split Q / K / V). Default `lora`. |
 | `--target-modules` | Which linear layers receive adapters. Required when `--lora-rank > 0`. Accepts `all-linear` or a comma-separated list (HF names like `q_proj,k_proj,v_proj,o_proj` or Megatron names like `linear_qkv,linear_proj`). |
 | `--exclude-modules` | Comma-separated names to subtract from `--target-modules`. |
-| `--lora-adapter-path` | Path to a pre-trained adapter to resume from. |
+| `--lora-adapter-path` | `adapter/` directory of a miles LoRA checkpoint to resume from: the adapter, optimizer and LR scheduler. Add `--no-load-optim` to load the adapter only, e.g. from a checkpoint without the full optimizer state. |
 | `--lora-sync-from-tensor` | Sync adapter weights to SGLang via in-memory tensors instead of a file round-trip. |
 
 <Warning>

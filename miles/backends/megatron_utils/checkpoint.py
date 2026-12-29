@@ -11,8 +11,9 @@ from megatron.training.checkpointing import save_checkpoint
 from megatron.training.global_vars import get_args
 
 from miles.utils import megatron_bridge_utils
+from miles.utils.argparse_utils import inplace_modify_args
 
-from .lora_utils import is_lora_enabled, is_lora_model, load_lora_adapter, save_lora_checkpoint
+from .lora_utils import is_lora_model, load_lora_adapter, save_lora_checkpoint
 
 try:
     # Here we patch out the `validate_non_overlapping_shards_metadata` in both functions
@@ -101,9 +102,43 @@ def load_checkpoint(ddp_model, optimizer, opt_param_scheduler, checkpointing_con
     # ref: how megatron `load_checkpoint` gets directory
     args = get_args()
 
+    if (
+        not _has_local_checkpoint_manager(checkpointing_context)
+        and is_lora_model(ddp_model)
+        and _is_lora_checkpoint(args.load)
+    ):
+        # it holds no base weights, so those come from the base model
+        adapter_path = Path(args.load) / "adapter"
+        base = dict(load=args.ref_load or args.hf_checkpoint, no_load_optim=True, no_load_rng=True, finetune=True)
+        with inplace_modify_args(args, base):
+            result = _load_model(ddp_model, None, None, checkpointing_context, skip_load_to_model_and_opt)
+    else:
+        adapter_path = getattr(args, "lora_adapter_path", None)
+        result = _load_model(
+            ddp_model, optimizer, opt_param_scheduler, checkpointing_context, skip_load_to_model_and_opt
+        )
+
+    # a critic has no adapter to load, also when LoRA is enabled
+    if adapter_path is not None and is_lora_model(ddp_model):
+        iteration = load_lora_adapter(
+            ddp_model,
+            adapter_path,
+            optimizer=optimizer,
+            opt_param_scheduler=opt_param_scheduler,
+            load_optimizer=not args.no_load_optim,
+        )
+        if iteration is not None:
+            result = (iteration, result[1])
+
+    return result
+
+
+def _load_model(ddp_model, optimizer, opt_param_scheduler, checkpointing_context, skip_load_to_model_and_opt):
+    """Load the checkpoint at ``args.load``, in Megatron's or HuggingFace's format."""
+    args = get_args()
     load_path = args.load
 
-    has_local_checkpoint_manager = "local_checkpoint_manager" in (checkpointing_context or {})
+    has_local_checkpoint_manager = _has_local_checkpoint_manager(checkpointing_context)
     if has_local_checkpoint_manager:
         logger.info("Skipping disk path validation: using in-memory checkpoint via local_checkpoint_manager")
     else:
@@ -127,27 +162,6 @@ def load_checkpoint(ddp_model, optimizer, opt_param_scheduler, checkpointing_con
             load_path=load_path,
         )
 
-    # Load LoRA adapter weights if available
-    if is_lora_enabled(args):
-        adapter_path = getattr(args, "lora_adapter_path", None)
-        if adapter_path is not None:
-            loaded, iteration = load_lora_adapter(
-                ddp_model,
-                adapter_path,
-                optimizer=optimizer,
-                opt_param_scheduler=opt_param_scheduler,
-            )
-            if loaded:
-                logger.info(f"Successfully loaded LoRA adapter from {adapter_path}")
-                if iteration is not None:
-                    result = (iteration, result[1])
-            else:
-                logger.warning(
-                    f"LoRA is enabled and --lora-adapter-path={adapter_path} was specified, "
-                    f"but adapter weights could not be loaded. "
-                    f"Training will start with freshly initialized adapter weights."
-                )
-
     return result
 
 
@@ -170,10 +184,25 @@ def save_checkpoint_with_lora(iteration, model, optimizer, opt_param_scheduler):
         save_checkpoint(iteration, model, optimizer, opt_param_scheduler)
 
 
+def _has_local_checkpoint_manager(checkpointing_context: dict | None) -> bool:
+    return "local_checkpoint_manager" in (checkpointing_context or {})
+
+
 def _is_megatron_checkpoint(path: str | Path) -> bool:
-    return (Path(path) / "latest_checkpointed_iteration.txt").is_file() or bool(
-        re.fullmatch(r"iter_\d{7}", Path(path).name)
-    )
+    return _has_tracker_file(path) or _is_iteration_dir(path)
+
+
+def _is_lora_checkpoint(path: str | Path) -> bool:
+    """An ``iter_N`` without the tracker file Megatron needs to load it, as save_checkpoint_with_lora leaves it."""
+    return _is_iteration_dir(path) and not _has_tracker_file(path)
+
+
+def _has_tracker_file(path: str | Path) -> bool:
+    return (Path(path) / "latest_checkpointed_iteration.txt").is_file()
+
+
+def _is_iteration_dir(path: str | Path) -> bool:
+    return bool(re.fullmatch(r"iter_\d{7}", Path(path).name))
 
 
 def _load_checkpoint_hf(ddp_model, optimizer, args, load_path: str):
